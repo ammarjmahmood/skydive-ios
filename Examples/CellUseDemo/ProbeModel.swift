@@ -154,6 +154,18 @@ final class ProbeModel {
         !selectedGate.attempted && !selectedGate.armed && sequenceGate.stage == .idle
     }
     var glideStatus = ""
+    // External sessions share the normal input gates and background watchdog.
+    func armExternal(_ agent: ExternalAgent) {
+        guard canArmControlDemo, let session else { return }
+        armRuntime(session: session, agent: agent, provider: "External", demo: "External")
+    }
+
+    func resetExternal() async {
+        guard agentRun?.demo == "External" else { return }
+        await stop()
+        agentRun = nil
+    }
+
     func armGlide(goal: String, key: String?) {
         guard canArmControlDemo, let session else { return }
         let agent: any PhoneAgent

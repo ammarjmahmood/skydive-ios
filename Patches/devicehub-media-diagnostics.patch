@@ -1025,3 +1025,94 @@
  
          var firstFailure = teardownFailure
          if let handle {
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
+index a2b116e..06eaa12 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
+@@ -168,6 +168,9 @@ extension RemotePairingBonjourTransport {
+         activeCandidateServiceKey = nil
+         if let verifiedDeviceID {
+             state.rejectedServiceNames.remove(job.serviceKey)
++            if let snapshot = state.announces[job.serviceKey], snapshot.hostName != "skydive.local." {
++                rememberLocalService(snapshot)
++            }
+             state.matchesByServiceName[job.serviceKey] = verifiedDeviceID
+             browsingState = state
+             yieldAvailability(state)
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
+index dc9cbfd..9bbd2a7 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
+@@ -25,6 +25,7 @@ public actor RemotePairingBonjourTransport {
+                 [RemotePairingAvailability],
+                 Error
+             >.Continuation
++        var announces: [String: BonjourResolvedServiceSnapshot] = [:]
+         var didStart = false
+         var knownDevices: [KnownRemotePairingDevice]
+         var matchesByServiceName: [String: DeviceID] = [:]
+@@ -414,6 +415,48 @@ extension RemotePairingBonjourTransport {
+         for event in pendingEvents {
+             await receiveBrowserEvent(event, token: token)
+         }
++        if !knownDevices.isEmpty, Self.discoveryFile != nil {
++            Task { [weak self] in
++                try? await Task.sleep(for: .milliseconds(1500))
++                await self?.tryLocalDiscoveryHint(token: token)
++            }
++        }
++    }
++
++    // Only this build routes every remote session to the local packet tunnel.
++    private static var discoveryFile: URL? {
++        guard Bundle.main.object(forInfoDictionaryKey: "LocalPairingHint") as? Bool == true else { return nil }
++        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
++            .first?.appendingPathComponent("LocalDiscoveryHint.plist")
++    }
++
++    struct LocalDiscoveryHint: Codable {
++        let name: String
++        let txt: Data
++        let saved: Date
++    }
++
++    func rememberLocalService(_ snapshot: BonjourResolvedServiceSnapshot) {
++        guard let file = Self.discoveryFile else { return }
++        let hint = LocalDiscoveryHint(name: snapshot.serviceName, txt: snapshot.txtRecord, saved: Date())
++        guard let data = try? PropertyListEncoder().encode(hint) else { return }
++        try? data.write(to: file, options: [.atomic, .completeFileProtection])
++    }
++
++    private func tryLocalDiscoveryHint(token: UUID) async {
++        guard let state = browsingState, state.token == token,
++              state.matchesByServiceName.isEmpty,
++              let file = Self.discoveryFile, let data = try? Data(contentsOf: file),
++              let hint = try? PropertyListDecoder().decode(LocalDiscoveryHint.self, from: data),
++              (0...604800).contains(Date().timeIntervalSince(hint.saved)),
++              state.servicesByName[hint.name.lowercased()] == nil,
++              let endpoint = try? NativeResolvedEndpoint(family: .ipv4,
++                  address: Data([10, 7, 0, 1]), scopeID: 0, port: 49152) else { return }
++        // Re-enter normal identity resolution and Pair Verify. A cached TXT
++        // record alone must never mark a device reachable.
++        await handleResolved(BonjourResolvedServiceSnapshot(
++            serviceName: hint.name, hostName: "skydive.local.", port: 49152,
++            resolvedEndpoints: [endpoint], txtRecord: hint.txt), token: token)
+     }
+ 
+     private func receiveBrowserEvent(
+@@ -444,6 +487,7 @@ extension RemotePairingBonjourTransport {
+                 return
+             }
+             let serviceKey = serviceName.lowercased()
++            state.announces.removeValue(forKey: serviceKey)
+             let removedMatch = state.matchesByServiceName.removeValue(
+                 forKey: serviceKey
+             )
+@@ -523,6 +567,7 @@ extension RemotePairingBonjourTransport {
+         state.nextCandidateRevision &+= 1
+         state.revisionsByServiceName[serviceKey] =
+             state.nextCandidateRevision
++        state.announces[serviceKey] = snapshot
+         state.servicesByName[serviceKey] = service
+         browsingState = state
+         if needsActiveCancellation {

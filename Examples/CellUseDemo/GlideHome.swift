@@ -23,6 +23,7 @@ struct GlideHome: View {
     @State private var reconnect: Task<Void,Never>?
     private var canStart: Bool { returning || model.phoneReady }
     @State private var login: Task<Void,Never>?
+    @State private var external = false
     @State private var settings = false
     @State private var setup = false
     @State private var authorize = false
@@ -84,6 +85,7 @@ struct GlideHome: View {
         guard phase == .active, SkydiveLaunch.shared.consume() else { return }
         guard !live.active, reconnect == nil, !account.busy, !setup, !authorize,
               !share, !inbox.presented, page == nil else { return }
+        if external { return }
         if settings {
             settings = false
             problem = "Settings closed. Tap Start session when you’re ready."
@@ -237,6 +239,12 @@ struct GlideHome: View {
                     .contentShape(Capsule())
                 }.buttonStyle(.plain).frame(maxWidth:380)
                     .animation(reduceMotion ? nil : .easeInOut(duration:0.24),value:live.active)
+                // External agents use phone pairing independently of ChatGPT.
+                if !live.active && !account.busy && reconnect == nil {
+                    Button(canStart ? "External agent" : "Set up phone control for external agents") {
+                        if canStart { external = true } else { setup = true }
+                    }.padding(.top, 12)
+                }
                 if !account.busy && !account.signedIn {
                     Button("Sign in with a code instead") { usingCode = true; authorize = true }
                         .font(.subheadline).padding(.top,16)
@@ -279,6 +287,7 @@ struct GlideHome: View {
                     }
             }.presentationDetents([.medium,.large])
         }
+        .sheet(isPresented:$external) { ExternalAgentPanel(model:model) }
         .sheet(isPresented:$settings) {
             SkydiveSettings(model:model,account:account,diagnostics:live.diagnostics)
                 .onDisappear { if !account.signedIn { problem = "" } }

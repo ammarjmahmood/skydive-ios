@@ -37,6 +37,13 @@ final class OnDeviceAgentRun {
             configuration.maximumDecisionFrameAge = 10
             configuration.maximumDecisions = 4
         }
+        // External agents need time for a desktop round trip.
+        if demo == "External" {
+            configuration.initialDelay = 4
+            configuration.decisionTimeout = 15
+            configuration.maximumDecisionFrameAge = 15
+            configuration.maximumDecisions = 6
+        }
         if extended { configuration.initialDelay = 60; configuration.runTimeout = 95 }
         self.demo = demo
         runtime = CellUseRuntime(runID: runID, session: session, agent: agent, configuration: configuration)
