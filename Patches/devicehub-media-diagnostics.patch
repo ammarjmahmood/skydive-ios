@@ -1,6 +1,8 @@
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubMedia/DeviceHubMedia.swift b/Packages/DeviceHubKit/Sources/DeviceHubMedia/DeviceHubMedia.swift
+index a92fb7b..0372794 100644
 --- a/Packages/DeviceHubKit/Sources/DeviceHubMedia/DeviceHubMedia.swift
 +++ b/Packages/DeviceHubKit/Sources/DeviceHubMedia/DeviceHubMedia.swift
-@@ -250,3 +250,80 @@
+@@ -250,3 +250,80 @@ public struct HEVCCompressedSample: Equatable, Sendable {
          return containsSyncNALUnit
      }
  }
@@ -81,9 +83,249 @@
 +        lock.withLock { entries.filter { $0.0 == generation.rawValue }.map { $0.1 } }
 +    }
 +}
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubMedia/HEVCVideoDecoder.swift b/Packages/DeviceHubKit/Sources/DeviceHubMedia/HEVCVideoDecoder.swift
+index d8301a7..8428039 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubMedia/HEVCVideoDecoder.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubMedia/HEVCVideoDecoder.swift
+@@ -32,6 +32,7 @@ public actor HEVCVideoDecoder {
+     public nonisolated let frames: AsyncThrowingStream<RemoteDisplayFrame, Error>
+ 
+     private let generation: SessionGeneration
++    private let decoderMode: MediaFailureProbe.DecoderMode
+     private let gate: FrameDeliveryGate
+     private var nextPipelineToken: UInt64 = 1
+     private var nextPresentationTimeValue: Int64 = 0
+@@ -54,6 +55,7 @@ public actor HEVCVideoDecoder {
+         }
+         frames = pair.stream
+         self.generation = generation
++        self.decoderMode = MediaFailureProbe.shared.decoderMode
+         self.gate = gate
+     }
+ 
+@@ -141,6 +143,8 @@ public actor HEVCVideoDecoder {
+             completionHandler: completion
+         )
+         guard status == noErr else {
++            MediaFailureProbe.shared.record(generation: generation, source: .videoToolbox,
++                error: mediaSystemError(operation: .submitFrame, status: status), status: status)
+             DeviceHubMediaTrace.emit(
+                 "decoder_submit_failed status=\(status)"
+             )
+@@ -269,21 +273,41 @@ public actor HEVCVideoDecoder {
+             kCVPixelBufferIOSurfacePropertiesKey:
+                 [:] as CFDictionary
+         ] as CFDictionary
++        let specification: CFDictionary? = decoderMode == .softwareOnly
++            ? [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:
++                NSNumber(value: false)] as CFDictionary : nil
+         var session: VTDecompressionSession?
+         let creationStatus = VTDecompressionSessionCreate(
+             allocator: kCFAllocatorDefault,
+             formatDescription: formatDescription,
+-            decoderSpecification: nil,
++            decoderSpecification: specification,
+             imageBufferAttributes: attributes,
+             decompressionSessionOut: &session
+         )
+         guard creationStatus == noErr, let session else {
++            MediaFailureProbe.shared.record(generation: generation, source: .videoToolbox,
++                error: mediaSystemError(operation: .createDecompressionSession, status: creationStatus),
++                status: creationStatus)
+             throw mediaSystemError(
+                 operation: .createDecompressionSession,
+                 status: creationStatus
+             )
+         }
+ 
++        var hardwareValue: CFTypeRef?
++        let hardwareQueryStatus = VTSessionCopyProperty(session,
++            key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
++            allocator: kCFAllocatorDefault, valueOut: &hardwareValue)
++        let hardwareAccelerated = hardwareQueryStatus == noErr
++            ? (hardwareValue as? NSNumber)?.boolValue : nil
++        MediaFailureProbe.shared.recordConfiguration(generation: generation, mode: decoderMode,
++            hardwareAccelerated: hardwareAccelerated, queryStatus: hardwareQueryStatus)
++        // A software experiment must never silently run on a confirmed hardware decoder.
++        if decoderMode == .softwareOnly && hardwareAccelerated == true {
++            VTDecompressionSessionInvalidate(session)
++            throw MediaDecoderError.systemFailure(.createDecompressionSession, .unsupportedFormat)
++        }
++
+         let propertyStatus = VTSessionSetProperty(
+             session,
+             key: kVTDecompressionPropertyKey_RealTime,
+@@ -462,6 +486,8 @@ final class FrameDeliveryGate: @unchecked Sendable {
+             return
+         }
+         guard status == noErr else {
++            MediaFailureProbe.shared.record(generation: metadata.generation, source: .videoToolbox,
++                error: mediaSystemError(operation: .completeFrame, status: status), status: status)
+             fail(
+                 token: token,
+                 error: mediaSystemError(
+@@ -487,6 +513,9 @@ final class FrameDeliveryGate: @unchecked Sendable {
+             imageOut: &image
+         )
+         guard conversionStatus == noErr, let image else {
++            MediaFailureProbe.shared.record(generation: metadata.generation, source: .videoToolbox,
++                error: mediaSystemError(operation: .createImage, status: conversionStatus),
++                status: conversionStatus)
+             fail(
+                 token: token,
+                 error: mediaSystemError(
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionBoundary.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionBoundary.swift
+index d6df06c..9a5a134 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionBoundary.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionBoundary.swift
+@@ -1,5 +1,6 @@
+ import DeviceHubCore
+ import Foundation
++import Darwin
+ 
+ /// Capabilities implemented by the artifact-backed native session adapter.
+ ///
+@@ -350,6 +351,43 @@ public struct NativeResolvedEndpoint:
+     public let port: UInt16
+     public let scopeID: UInt32
+ 
++    // This fixed destination is available only to the opted-in phone app.
++    // The Bonjour initializer still rejects loopback from untrusted advertisements.
++    public static var cellularPairingEndpoint: Self? {
++        #if os(iOS) && !targetEnvironment(simulator)
++        guard Bundle.main.object(forInfoDictionaryKey: "CellularSelfPairing") as? Bool == true else { return nil }
++        var first: UnsafeMutablePointer<ifaddrs>?
++        guard getifaddrs(&first) == 0 else { return nil }
++        defer { freeifaddrs(first) }
++        var cursor = first
++        var mobile = false
++        while let item = cursor {
++            defer { cursor = item.pointee.ifa_next }
++            guard item.pointee.ifa_flags & UInt32(IFF_UP) != 0,
++                  let addr = item.pointee.ifa_addr else { continue }
++            let family = Int32(addr.pointee.sa_family)
++            if family == AF_INET6 {
++                let ip = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in6.self).pointee.sin6_addr
++                let bytes = ip.__u6_addr.__u6_addr8
++                if bytes.0 == 0xfe && bytes.1 & 0xc0 == 0x80 { continue }
++            } else if family != AF_INET { continue }
++            let name = String(cString: item.pointee.ifa_name)
++            if name == "en0" { return nil }
++            if name.hasPrefix("pdp_ip") { mobile = true }
++        }
++        return mobile ? Self(localPairing: ()) : nil
++        #else
++        return nil
++        #endif
++    }
++
++    private init(localPairing: Void) {
++        family = .ipv4
++        address = Data([127, 0, 0, 1])
++        scopeID = 0
++        port = 49152
++    }
++
+     public init(
+         family: NativeIPAddressFamily,
+         address: Data,
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
+index a2b116e..06eaa12 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
+@@ -168,6 +168,9 @@ extension RemotePairingBonjourTransport {
+         activeCandidateServiceKey = nil
+         if let verifiedDeviceID {
+             state.rejectedServiceNames.remove(job.serviceKey)
++            if let snapshot = state.announces[job.serviceKey], snapshot.hostName != "skydive.local." {
++                rememberLocalService(snapshot)
++            }
+             state.matchesByServiceName[job.serviceKey] = verifiedDeviceID
+             browsingState = state
+             yieldAvailability(state)
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
+index dc9cbfd..d61e64f 100644
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
+@@ -25,6 +25,7 @@ public actor RemotePairingBonjourTransport {
+                 [RemotePairingAvailability],
+                 Error
+             >.Continuation
++        var announces: [String: BonjourResolvedServiceSnapshot] = [:]
+         var didStart = false
+         var knownDevices: [KnownRemotePairingDevice]
+         var matchesByServiceName: [String: DeviceID] = [:]
+@@ -414,6 +415,49 @@ extension RemotePairingBonjourTransport {
+         for event in pendingEvents {
+             await receiveBrowserEvent(event, token: token)
+         }
++        if !knownDevices.isEmpty, NativeResolvedEndpoint.cellularPairingEndpoint != nil, Self.discoveryFile != nil {
++            Task { [weak self] in
++                try? await Task.sleep(for: .milliseconds(1500))
++                await self?.tryLocalDiscoveryHint(token: token)
++            }
++        }
++    }
++
++    // Only this build routes every remote session to the local packet tunnel.
++    private static var discoveryFile: URL? {
++        guard Bundle.main.object(forInfoDictionaryKey: "LocalPairingHint") as? Bool == true else { return nil }
++        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
++            .first?.appendingPathComponent("LocalDiscoveryHint.plist")
++    }
++
++    struct LocalDiscoveryHint: Codable {
++        let name: String
++        let txt: Data
++        let saved: Date
++    }
++
++    func rememberLocalService(_ snapshot: BonjourResolvedServiceSnapshot) {
++        guard let file = Self.discoveryFile else { return }
++        let hint = LocalDiscoveryHint(name: snapshot.serviceName, txt: snapshot.txtRecord, saved: Date())
++        guard let data = try? PropertyListEncoder().encode(hint) else { return }
++        try? data.write(to: file, options: [.atomic, .completeFileProtection])
++    }
++
++    private func tryLocalDiscoveryHint(token: UUID) async {
++        guard NativeResolvedEndpoint.cellularPairingEndpoint != nil,
++              let state = browsingState, state.token == token,
++              state.matchesByServiceName.isEmpty,
++              let file = Self.discoveryFile, let data = try? Data(contentsOf: file),
++              let hint = try? PropertyListDecoder().decode(LocalDiscoveryHint.self, from: data),
++              (0...604800).contains(Date().timeIntervalSince(hint.saved)),
++              state.servicesByName[hint.name.lowercased()] == nil,
++              let endpoint = try? NativeResolvedEndpoint(family: .ipv4,
++                  address: Data([10, 7, 0, 1]), scopeID: 0, port: 49152) else { return }
++        // Re-enter normal identity resolution and Pair Verify. A cached TXT
++        // record alone must never mark a device reachable.
++        await handleResolved(BonjourResolvedServiceSnapshot(
++            serviceName: hint.name, hostName: "skydive.local.", port: 49152,
++            resolvedEndpoints: [endpoint], txtRecord: hint.txt), token: token)
+     }
+ 
+     private func receiveBrowserEvent(
+@@ -444,6 +488,7 @@ extension RemotePairingBonjourTransport {
+                 return
+             }
+             let serviceKey = serviceName.lowercased()
++            state.announces.removeValue(forKey: serviceKey)
+             let removedMatch = state.matchesByServiceName.removeValue(
+                 forKey: serviceKey
+             )
+@@ -523,6 +568,7 @@ extension RemotePairingBonjourTransport {
+         state.nextCandidateRevision &+= 1
+         state.revisionsByServiceName[serviceKey] =
+             state.nextCandidateRevision
++        state.announces[serviceKey] = snapshot
+         state.servicesByName[serviceKey] = service
+         browsingState = state
+         if needsActiveCancellation {
+diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionMediaOperation.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionMediaOperation.swift
+index f24ee0d..5942344 100644
 --- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionMediaOperation.swift
 +++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionMediaOperation.swift
-@@ -26,6 +26,7 @@
+@@ -26,6 +26,7 @@ extension RemoteSessionOperation {
                          let decoder,
                          let decoderConfiguration
                      else {
@@ -91,7 +333,7 @@
                          throw DeviceHubError.decoderFailed
                      }
                      try await decoder.decode(
-@@ -38,17 +39,36 @@
+@@ -38,17 +39,36 @@ extension RemoteSessionOperation {
                  case .discontinuity:
                      try await resetDecoder()
  
@@ -129,7 +371,7 @@
              await terminateForMediaFailure(
                  error.deviceHubError,
                  stage: mediaDiagnosticStage(for: error)
-@@ -56,6 +76,7 @@
+@@ -56,6 +76,7 @@ extension RemoteSessionOperation {
          } catch let error as DeviceHubError {
              await terminateForMediaFailure(error)
          } catch {
@@ -137,7 +379,7 @@
              await terminateForMediaFailure(.decoderFailed)
          }
      }
-@@ -71,15 +92,18 @@
+@@ -71,15 +92,18 @@ extension RemoteSessionOperation {
              guard !Task.isCancelled else {
                  return
              }
@@ -156,96 +398,11 @@
              await terminateForMediaFailure(.decoderFailed)
          }
      }
---- a/Packages/DeviceHubKit/Sources/DeviceHubMedia/HEVCVideoDecoder.swift
-+++ b/Packages/DeviceHubKit/Sources/DeviceHubMedia/HEVCVideoDecoder.swift
-@@ -32,6 +32,7 @@
-     public nonisolated let frames: AsyncThrowingStream<RemoteDisplayFrame, Error>
- 
-     private let generation: SessionGeneration
-+    private let decoderMode: MediaFailureProbe.DecoderMode
-     private let gate: FrameDeliveryGate
-     private var nextPipelineToken: UInt64 = 1
-     private var nextPresentationTimeValue: Int64 = 0
-@@ -54,6 +55,7 @@
-         }
-         frames = pair.stream
-         self.generation = generation
-+        self.decoderMode = MediaFailureProbe.shared.decoderMode
-         self.gate = gate
-     }
- 
-@@ -141,6 +143,8 @@
-             completionHandler: completion
-         )
-         guard status == noErr else {
-+            MediaFailureProbe.shared.record(generation: generation, source: .videoToolbox,
-+                error: mediaSystemError(operation: .submitFrame, status: status), status: status)
-             DeviceHubMediaTrace.emit(
-                 "decoder_submit_failed status=\(status)"
-             )
-@@ -269,19 +273,39 @@
-             kCVPixelBufferIOSurfacePropertiesKey:
-                 [:] as CFDictionary
-         ] as CFDictionary
-+        let specification: CFDictionary? = decoderMode == .softwareOnly
-+            ? [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:
-+                NSNumber(value: false)] as CFDictionary : nil
-         var session: VTDecompressionSession?
-         let creationStatus = VTDecompressionSessionCreate(
-             allocator: kCFAllocatorDefault,
-             formatDescription: formatDescription,
--            decoderSpecification: nil,
-+            decoderSpecification: specification,
-             imageBufferAttributes: attributes,
-             decompressionSessionOut: &session
-         )
-         guard creationStatus == noErr, let session else {
-+            MediaFailureProbe.shared.record(generation: generation, source: .videoToolbox,
-+                error: mediaSystemError(operation: .createDecompressionSession, status: creationStatus),
-+                status: creationStatus)
-             throw mediaSystemError(
-                 operation: .createDecompressionSession,
-                 status: creationStatus
-             )
-+        }
-+
-+        var hardwareValue: CFTypeRef?
-+        let hardwareQueryStatus = VTSessionCopyProperty(session,
-+            key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-+            allocator: kCFAllocatorDefault, valueOut: &hardwareValue)
-+        let hardwareAccelerated = hardwareQueryStatus == noErr
-+            ? (hardwareValue as? NSNumber)?.boolValue : nil
-+        MediaFailureProbe.shared.recordConfiguration(generation: generation, mode: decoderMode,
-+            hardwareAccelerated: hardwareAccelerated, queryStatus: hardwareQueryStatus)
-+        // A software experiment must never silently run on a confirmed hardware decoder.
-+        if decoderMode == .softwareOnly && hardwareAccelerated == true {
-+            VTDecompressionSessionInvalidate(session)
-+            throw MediaDecoderError.systemFailure(.createDecompressionSession, .unsupportedFormat)
-         }
- 
-         let propertyStatus = VTSessionSetProperty(
-@@ -462,6 +486,8 @@
-             return
-         }
-         guard status == noErr else {
-+            MediaFailureProbe.shared.record(generation: metadata.generation, source: .videoToolbox,
-+                error: mediaSystemError(operation: .completeFrame, status: status), status: status)
-             fail(
-                 token: token,
-                 error: mediaSystemError(
-@@ -487,6 +513,9 @@
-             imageOut: &image
-         )
-         guard conversionStatus == noErr, let image else {
-+            MediaFailureProbe.shared.record(generation: metadata.generation, source: .videoToolbox,
-+                error: mediaSystemError(operation: .createImage, status: conversionStatus),
-+                status: conversionStatus)
-             fail(
-                 token: token,
-                 error: mediaSystemError(
+diff --git a/Rust/DeviceHubFFI/include/device_hub_ffi.h b/Rust/DeviceHubFFI/include/device_hub_ffi.h
+index 3bde721..9916816 100644
 --- a/Rust/DeviceHubFFI/include/device_hub_ffi.h
 +++ b/Rust/DeviceHubFFI/include/device_hub_ffi.h
-@@ -214,6 +214,8 @@
+@@ -214,6 +214,8 @@ typedef uint32_t DhRemoteOperation;
  #define DH_REMOTE_OPERATION_SCREENSHOT ((DhRemoteOperation)1)
  #define DH_REMOTE_OPERATION_CONTROL_STREAM ((DhRemoteOperation)2)
  #define DH_REMOTE_OPERATION_PAIR_VERIFY ((DhRemoteOperation)3)
@@ -254,9 +411,11 @@
  
  typedef uint32_t DhVideoNegotiationOutcome;
  #define DH_VIDEO_NEGOTIATION_SUCCEEDED ((DhVideoNegotiationOutcome)1)
+diff --git a/Rust/DeviceHubFFI/src/abi.rs b/Rust/DeviceHubFFI/src/abi.rs
+index 3ecebbc..53bccd9 100644
 --- a/Rust/DeviceHubFFI/src/abi.rs
 +++ b/Rust/DeviceHubFFI/src/abi.rs
-@@ -348,6 +348,8 @@
+@@ -348,6 +348,8 @@ pub enum DhRemoteOperation {
      ControlStream = 2,
      /// Authenticate one discovered endpoint with Pair Verify and complete.
      PairVerify = 3,
@@ -265,9 +424,11 @@
  }
  
  /// Result of configuring the caller-owned video receiver.
+diff --git a/Rust/DeviceHubFFI/src/model.rs b/Rust/DeviceHubFFI/src/model.rs
+index 5ccdd48..fcb73cd 100644
 --- a/Rust/DeviceHubFFI/src/model.rs
 +++ b/Rust/DeviceHubFFI/src/model.rs
-@@ -348,6 +348,7 @@
+@@ -348,6 +348,7 @@ pub(crate) struct RemoteOperation {
  /// Copied operation-specific state for an authenticated remote session.
  #[derive(Clone, Debug)]
  pub(crate) enum RemoteMode {
@@ -275,7 +436,7 @@
      Screenshot,
      ControlStream,
      PairVerify,
-@@ -479,6 +480,14 @@
+@@ -479,6 +480,14 @@ impl RemoteOperation {
              "Video negotiator offer is invalid.",
          )?;
          let mode = match raw.operation {
@@ -290,7 +451,7 @@
              value if value == crate::abi::DhRemoteOperation::Screenshot as u32 => {
                  if !offer.is_empty() {
                      return Err(ValidationError::new(
-@@ -947,6 +956,16 @@
+@@ -947,6 +956,16 @@ mod tests {
          );
      }
  
@@ -307,20 +468,11 @@
      fn matching_auth_tag() -> [u8; 6] {
          compute_auth_tag(&[2; 16], "2C59A560-57EB-48FA-8287-482A30ADE1A1")
      }
---- a/Rust/DeviceHubFFI/src/session.rs
-+++ b/Rust/DeviceHubFFI/src/session.rs
-@@ -1172,7 +1172,7 @@
-     let is_control_stream = matches!(
-         &operation,
-         Operation::Remote(operation)
--            if matches!(&operation.mode, crate::model::RemoteMode::ControlStream)
-+            if matches!(&operation.mode, crate::model::RemoteMode::ControlStream | crate::model::RemoteMode::ScreenshotProbe)
-     );
-     let result = if is_control_stream {
-         Some(runtime.block_on(crate::protocol::run(
+diff --git a/Rust/DeviceHubFFI/src/protocol.rs b/Rust/DeviceHubFFI/src/protocol.rs
+index 62f4d7c..33e171a 100644
 --- a/Rust/DeviceHubFFI/src/protocol.rs
 +++ b/Rust/DeviceHubFFI/src/protocol.rs
-@@ -402,6 +402,12 @@
+@@ -402,6 +402,12 @@ async fn run_remote(
      let readiness = verify_developer_readiness(&mut adapter, &mut handshake).await?;
  
      match operation.mode {
@@ -333,7 +485,7 @@
          RemoteMode::Screenshot => {
              capture_screenshot(&readiness, &mut adapter, &mut handshake, &emitter).await?;
              stage(
-@@ -469,7 +475,7 @@
+@@ -469,7 +475,7 @@ async fn capture_screenshot(
      provider: &mut impl RsdProvider,
      handshake: &mut RsdHandshake,
      emitter: &EventEmitter,
@@ -342,7 +494,7 @@
      emitter.phase(
          DhConnectionPhase::CapturingScreenshot,
          DhSessionState::Connected,
-@@ -494,7 +500,109 @@
+@@ -494,7 +500,109 @@ async fn capture_screenshot(
              "The target returned an invalid PNG screenshot.",
          )
      })?;
@@ -453,7 +605,7 @@
  }
  
  fn nonzero_video_ssrc(identifier: uuid::Uuid) -> u32 {
-@@ -737,7 +845,7 @@
+@@ -737,7 +845,7 @@ async fn run_control_stream(
                  let trace_label = input_trace_label(&command);
                  if let Err(failure) = handle_control_command(
                          command,
@@ -462,7 +614,7 @@
                          VIDEO_SENDER_PORT,
                          &mut universal_hid,
                          keyboard_service_id,
-@@ -1127,7 +1235,7 @@
+@@ -1127,7 +1235,7 @@ fn remove_last_button(buttons: &mut Vec<HardwareButton>, button: HardwareButton)
  #[allow(clippy::too_many_arguments)]
  async fn handle_control_command(
      command: ControlCommand,
@@ -471,7 +623,7 @@
      remote_video_port: u16,
      universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
      keyboard_service_id: u64,
-@@ -1137,6 +1245,7 @@
+@@ -1137,6 +1245,7 @@ async fn handle_control_command(
  ) -> Result<(), PublicFailure> {
      match command {
          ControlCommand::VideoControlDatagram(datagram) => video_udp
@@ -479,152 +631,21 @@
              .send_to(remote_video_port, datagram.bytes)
              .await
              .map_err(|_| video_control_delivery_failed()),
---- a/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
-+++ b/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
-@@ -74,6 +74,7 @@
- enum DeviceHubNativeRemoteOperation: Equatable, Sendable {
-     case controlStream
-     case pairVerify
-+    case screenshotProbe
- 
-     fileprivate var nativeValue: DhRemoteOperation {
-         switch self {
-@@ -81,6 +82,8 @@
-             DH_REMOTE_OPERATION_CONTROL_STREAM
-         case .pairVerify:
-             DH_REMOTE_OPERATION_PAIR_VERIFY
-+        case .screenshotProbe:
-+            DH_REMOTE_OPERATION_SCREENSHOT_PROBE
-         }
-     }
- 
-@@ -88,7 +91,7 @@
-         switch self {
-         case .controlStream:
-             true
--        case .pairVerify:
-+        case .pairVerify, .screenshotProbe:
-             false
-         }
-     }
---- a/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift
-+++ b/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift
-@@ -9,8 +9,8 @@
-     /// Construction only validates the linked ABI. It does not read or change
-     /// pairing records, credentials, profiles, signing state, or any device.
-     @MainActor
--    static func deviceHubLive() throws -> Self {
--        try DeviceHubNativeSessionFactory(environment: .live).client
-+    static func deviceHubLive(probeScreenshots: Bool = false) throws -> Self {
-+        try DeviceHubNativeSessionFactory(environment: .live, probeScreenshots: probeScreenshots).client
-     }
- }
- 
-@@ -28,12 +28,13 @@
-     private enum ControlOnlySessionCreation {
-         case pairing(NativePairingSessionRequest)
-         case pairVerify(NativeRemoteSessionRequest)
-+        case screenshotProbe(NativeRemoteSessionRequest)
- 
-         var generation: SessionGeneration {
-             switch self {
-             case let .pairing(request):
-                 request.generation
--            case let .pairVerify(request):
-+            case let .pairVerify(request), let .screenshotProbe(request):
-                 request.generation
-             }
-         }
-@@ -44,6 +45,8 @@
-             switch self {
-             case let .pairing(request):
-                 try await executor.createPairing(request)
-+            case let .screenshotProbe(request):
-+                try await executor.createRemote(request, operation: .screenshotProbe)
-             case let .pairVerify(request):
-                 try await executor.createRemote(
-                     request,
-@@ -70,6 +73,7 @@
-     private static let eventBufferCapacity = 64
- 
-     private let environment: Environment
-+    private let probeScreenshots: Bool
-     private let nativeCapabilities: NativeSessionCapabilities
- 
-     var client: NativeSessionClient {
-@@ -97,7 +101,8 @@
-         )
-     }
- 
--    init(environment: Environment) throws {
-+    init(environment: Environment, probeScreenshots: Bool = false) throws {
-+        self.probeScreenshots = probeScreenshots
-         let rawCapabilities = environment.functions.capabilities()
-         _ = try DeviceHubNativeABI(
-             version: environment.functions.abiVersion(),
-@@ -120,6 +125,9 @@
-     private func makeRemoteSession(
-         _ request: NativeRemoteSessionRequest
-     ) async throws(NativeSessionFailure) -> NativeSession {
-+        if probeScreenshots {
-+            return try await makeControlOnlySession(.screenshotProbe(request))
-+        }
-         let relay = DeviceHubNativeSessionRelay()
-         let videoBridge: NativeVideoEventBridge
-         do {
-@@ -144,10 +152,9 @@
-             generation: request.generation,
-             context: context,
-             relay: relay,
--            avConference: nil,
-             cleanupSurface: {}
-         )
--        guard bind(relay, context: context, executor: executor) else {
-+        guard bind(relay, executor: executor) else {
-             try await rollback(
-                 executor,
-                 preserving: Self.invalidStateFailure
-@@ -229,10 +236,9 @@
-             generation: creation.generation,
-             context: context,
-             relay: relay,
--            avConference: nil,
-             cleanupSurface: {}
-         )
--        guard bind(relay, context: context, executor: executor) else {
-+        guard bind(relay, executor: executor) else {
-             try await rollback(
-                 executor,
-                 preserving: Self.invalidStateFailure
-@@ -299,7 +305,6 @@
-         generation: SessionGeneration,
-         context: DeviceHubNativeCallbackContext,
-         relay: DeviceHubNativeSessionRelay,
--        avConference: DeviceHubAVConferenceSession?,
-         cleanupSurface: @escaping @Sendable () async -> Void
-     ) -> DeviceHubNativeSessionExecutor {
-         DeviceHubNativeSessionExecutor(
-@@ -308,20 +313,15 @@
-             context: context,
-             retainedContext: Unmanaged.passRetained(context),
-             relay: relay,
--            avConference: avConference,
-             cleanupSurface: cleanupSurface
-         )
-     }
- 
-     private func bind(
-         _ relay: DeviceHubNativeSessionRelay,
--        context: DeviceHubNativeCallbackContext,
-         executor: DeviceHubNativeSessionExecutor
-     ) -> Bool {
-         relay.bind(
--            receiverEvent: { [weak context] event in
--                context?.handleReceiverEvent(event)
--            },
-             videoControl: { [weak executor] datagram in
-                 executor?.enqueueVideoControl(datagram)
-             },
+diff --git a/Rust/DeviceHubFFI/src/session.rs b/Rust/DeviceHubFFI/src/session.rs
+index 20420f8..77c798e 100644
+--- a/Rust/DeviceHubFFI/src/session.rs
++++ b/Rust/DeviceHubFFI/src/session.rs
+@@ -1172,7 +1172,7 @@ fn run_worker(
+     let is_control_stream = matches!(
+         &operation,
+         Operation::Remote(operation)
+-            if matches!(&operation.mode, crate::model::RemoteMode::ControlStream)
++            if matches!(&operation.mode, crate::model::RemoteMode::ControlStream | crate::model::RemoteMode::ScreenshotProbe)
+     );
+     let result = if is_control_stream {
+         Some(runtime.block_on(crate::protocol::run(
+diff --git a/Sources/DeviceHubLive/DeviceHubAVConferenceSession.swift b/Sources/DeviceHubLive/DeviceHubAVConferenceSession.swift
+index 625a829..c527e2f 100644
 --- a/Sources/DeviceHubLive/DeviceHubAVConferenceSession.swift
 +++ b/Sources/DeviceHubLive/DeviceHubAVConferenceSession.swift
 @@ -1,18 +1,10 @@
@@ -646,7 +667,7 @@
          var videoControl: VideoControlHandler?
          var videoNegotiation: VideoNegotiationHandler?
      }
-@@ -22,30 +14,20 @@
+@@ -22,32 +14,22 @@ final class DeviceHubNativeSessionRelay: @unchecked Sendable {
  
      /// Installs both routes exactly once.
      func bind(
@@ -667,17 +688,19 @@
          handlers.videoControl = videoControl
          handlers.videoNegotiation = videoNegotiation
          return true
--    }
--
+     }
+ 
 -    func receive(_ event: DHAVConferenceReceiverEvent) {
 -        let operation = lock.withLock {
 -            handlers.receiverEvent
 -        }
 -        operation?(event)
-     }
- 
+-    }
+-
      func sendVideoControl(_ data: Data) {
-@@ -68,132 +50,3 @@
+         let operation = lock.withLock {
+             handlers.videoControl
+@@ -68,132 +50,3 @@ final class DeviceHubNativeSessionRelay: @unchecked Sendable {
          }
      }
  }
@@ -810,6 +833,8 @@
 -        )
 -    )
 -}
+diff --git a/Sources/DeviceHubLive/DeviceHubNativeCallbackContext.swift b/Sources/DeviceHubLive/DeviceHubNativeCallbackContext.swift
+index 3e20eaf..b903ece 100644
 --- a/Sources/DeviceHubLive/DeviceHubNativeCallbackContext.swift
 +++ b/Sources/DeviceHubLive/DeviceHubNativeCallbackContext.swift
 @@ -1,7 +1,6 @@
@@ -820,7 +845,7 @@
  import DeviceHubTransport
  import Foundation
  import OSLog
-@@ -34,7 +33,6 @@
+@@ -34,7 +33,6 @@ final class DeviceHubNativeCallbackContext: @unchecked Sendable {
          category: "native-session"
      )
  
@@ -828,7 +853,7 @@
      private var controlDecoder: DeviceHubNativeEventDecoder
      private let controlContinuation:
          AsyncThrowingStream<NativeSessionEvent, Error>.Continuation
-@@ -56,18 +54,16 @@
+@@ -56,18 +54,16 @@ final class DeviceHubNativeCallbackContext: @unchecked Sendable {
          controlContinuation:
          AsyncThrowingStream<NativeSessionEvent, Error>.Continuation,
          relay: DeviceHubNativeSessionRelay,
@@ -848,7 +873,7 @@
                  ? DeviceHubNativeMediaEventDecoder(generation: generation)
                  : nil
          self.now = now
-@@ -121,21 +117,13 @@
+@@ -121,21 +117,13 @@ final class DeviceHubNativeCallbackContext: @unchecked Sendable {
                  emit(event)
              }
  
@@ -877,7 +902,7 @@
          }
      }
  
-@@ -166,8 +154,8 @@
+@@ -166,8 +154,8 @@ final class DeviceHubNativeCallbackContext: @unchecked Sendable {
          }
  
          switch decoded {
@@ -888,13 +913,10 @@
  
          case let .configuration(configuration):
              handleConfiguration(configuration)
-@@ -177,21 +165,6 @@
+@@ -180,21 +168,6 @@ final class DeviceHubNativeCallbackContext: @unchecked Sendable {
+         }
+     }
  
-         case let .discontinuity(discontinuity):
-             handleDiscontinuity(discontinuity)
--        }
--    }
--
 -    private func handleDatagram(_ datagram: DeviceHubNativeVideoDatagram) {
 -        guard let avConference else {
 -            fail(videoDatagramFailure)
@@ -907,10 +929,13 @@
 -                "AVConference rejected an inbound datagram"
 -            )
 -            fail(videoDatagramFailure)
-         }
-     }
- 
-@@ -319,34 +292,6 @@
+-        }
+-    }
+-
+     private func handleConfiguration(
+         _ configuration: DeviceHubNativeVideoConfiguration
+     ) {
+@@ -319,34 +292,6 @@ extension DeviceHubNativeCallbackContext {
          }
      }
  
@@ -945,7 +970,7 @@
      func beginClosing() {
          lock.withLock {
              guard !isClosing else {
-@@ -511,41 +456,3 @@
+@@ -511,41 +456,3 @@ extension DeviceHubNativeCallbackContext {
          )
      }
  }
@@ -987,9 +1012,161 @@
 -        retryable: false
 -    )
 -}
+diff --git a/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift b/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
+index 6e3b033..d4431fb 100644
+--- a/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
++++ b/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
+@@ -74,6 +74,7 @@ struct DeviceHubNativeRemoteCallbacks {
+ enum DeviceHubNativeRemoteOperation: Equatable, Sendable {
+     case controlStream
+     case pairVerify
++    case screenshotProbe
+ 
+     fileprivate var nativeValue: DhRemoteOperation {
+         switch self {
+@@ -81,6 +82,8 @@ enum DeviceHubNativeRemoteOperation: Equatable, Sendable {
+             DH_REMOTE_OPERATION_CONTROL_STREAM
+         case .pairVerify:
+             DH_REMOTE_OPERATION_PAIR_VERIFY
++        case .screenshotProbe:
++            DH_REMOTE_OPERATION_SCREENSHOT_PROBE
+         }
+     }
+ 
+@@ -88,7 +91,7 @@ enum DeviceHubNativeRemoteOperation: Equatable, Sendable {
+         switch self {
+         case .controlStream:
+             true
+-        case .pairVerify:
++        case .pairVerify, .screenshotProbe:
+             false
+         }
+     }
+diff --git a/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift b/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift
+index 4c78fe3..6464d99 100644
+--- a/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift
++++ b/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift
+@@ -9,8 +9,8 @@ public extension NativeSessionClient {
+     /// Construction only validates the linked ABI. It does not read or change
+     /// pairing records, credentials, profiles, signing state, or any device.
+     @MainActor
+-    static func deviceHubLive() throws -> Self {
+-        try DeviceHubNativeSessionFactory(environment: .live).client
++    static func deviceHubLive(probeScreenshots: Bool = false) throws -> Self {
++        try DeviceHubNativeSessionFactory(environment: .live, probeScreenshots: probeScreenshots).client
+     }
+ }
+ 
+@@ -28,12 +28,13 @@ final class DeviceHubNativeSessionFactory {
+     private enum ControlOnlySessionCreation {
+         case pairing(NativePairingSessionRequest)
+         case pairVerify(NativeRemoteSessionRequest)
++        case screenshotProbe(NativeRemoteSessionRequest)
+ 
+         var generation: SessionGeneration {
+             switch self {
+             case let .pairing(request):
+                 request.generation
+-            case let .pairVerify(request):
++            case let .pairVerify(request), let .screenshotProbe(request):
+                 request.generation
+             }
+         }
+@@ -44,6 +45,8 @@ final class DeviceHubNativeSessionFactory {
+             switch self {
+             case let .pairing(request):
+                 try await executor.createPairing(request)
++            case let .screenshotProbe(request):
++                try await executor.createRemote(request, operation: .screenshotProbe)
+             case let .pairVerify(request):
+                 try await executor.createRemote(
+                     request,
+@@ -70,6 +73,7 @@ final class DeviceHubNativeSessionFactory {
+     private static let eventBufferCapacity = 64
+ 
+     private let environment: Environment
++    private let probeScreenshots: Bool
+     private let nativeCapabilities: NativeSessionCapabilities
+ 
+     var client: NativeSessionClient {
+@@ -97,7 +101,8 @@ final class DeviceHubNativeSessionFactory {
+         )
+     }
+ 
+-    init(environment: Environment) throws {
++    init(environment: Environment, probeScreenshots: Bool = false) throws {
++        self.probeScreenshots = probeScreenshots
+         let rawCapabilities = environment.functions.capabilities()
+         _ = try DeviceHubNativeABI(
+             version: environment.functions.abiVersion(),
+@@ -120,6 +125,9 @@ final class DeviceHubNativeSessionFactory {
+     private func makeRemoteSession(
+         _ request: NativeRemoteSessionRequest
+     ) async throws(NativeSessionFailure) -> NativeSession {
++        if probeScreenshots {
++            return try await makeControlOnlySession(.screenshotProbe(request))
++        }
+         let relay = DeviceHubNativeSessionRelay()
+         let videoBridge: NativeVideoEventBridge
+         do {
+@@ -144,10 +152,9 @@ final class DeviceHubNativeSessionFactory {
+             generation: request.generation,
+             context: context,
+             relay: relay,
+-            avConference: nil,
+             cleanupSurface: {}
+         )
+-        guard bind(relay, context: context, executor: executor) else {
++        guard bind(relay, executor: executor) else {
+             try await rollback(
+                 executor,
+                 preserving: Self.invalidStateFailure
+@@ -229,10 +236,9 @@ final class DeviceHubNativeSessionFactory {
+             generation: creation.generation,
+             context: context,
+             relay: relay,
+-            avConference: nil,
+             cleanupSurface: {}
+         )
+-        guard bind(relay, context: context, executor: executor) else {
++        guard bind(relay, executor: executor) else {
+             try await rollback(
+                 executor,
+                 preserving: Self.invalidStateFailure
+@@ -299,7 +305,6 @@ final class DeviceHubNativeSessionFactory {
+         generation: SessionGeneration,
+         context: DeviceHubNativeCallbackContext,
+         relay: DeviceHubNativeSessionRelay,
+-        avConference: DeviceHubAVConferenceSession?,
+         cleanupSurface: @escaping @Sendable () async -> Void
+     ) -> DeviceHubNativeSessionExecutor {
+         DeviceHubNativeSessionExecutor(
+@@ -308,20 +313,15 @@ final class DeviceHubNativeSessionFactory {
+             context: context,
+             retainedContext: Unmanaged.passRetained(context),
+             relay: relay,
+-            avConference: avConference,
+             cleanupSurface: cleanupSurface
+         )
+     }
+ 
+     private func bind(
+         _ relay: DeviceHubNativeSessionRelay,
+-        context: DeviceHubNativeCallbackContext,
+         executor: DeviceHubNativeSessionExecutor
+     ) -> Bool {
+         relay.bind(
+-            receiverEvent: { [weak context] event in
+-                context?.handleReceiverEvent(event)
+-            },
+             videoControl: { [weak executor] datagram in
+                 executor?.enqueueVideoControl(datagram)
+             },
+diff --git a/Sources/DeviceHubLive/DeviceHubNativeSessionExecutor.swift b/Sources/DeviceHubLive/DeviceHubNativeSessionExecutor.swift
+index 2eebc6c..517d847 100644
 --- a/Sources/DeviceHubLive/DeviceHubNativeSessionExecutor.swift
 +++ b/Sources/DeviceHubLive/DeviceHubNativeSessionExecutor.swift
-@@ -15,7 +15,6 @@
+@@ -15,7 +15,6 @@ final class DeviceHubNativeSessionExecutor: @unchecked Sendable {
          let failure: NativeSessionFailure?
      }
  
@@ -997,7 +1174,7 @@
      private let cancellationLock = NSLock()
      private var cancellationTask: Task<NativeSessionFailure?, Never>?
      private let cleanupSurface: @Sendable () async -> Void
-@@ -41,10 +40,8 @@
+@@ -41,10 +40,8 @@ final class DeviceHubNativeSessionExecutor: @unchecked Sendable {
          context: DeviceHubNativeCallbackContext,
          retainedContext: Unmanaged<DeviceHubNativeCallbackContext>,
          relay: DeviceHubNativeSessionRelay,
@@ -1008,7 +1185,7 @@
          self.cleanupSurface = cleanupSurface
          self.context = context
          self.functions = functions
-@@ -209,7 +206,7 @@
+@@ -209,7 +206,7 @@ final class DeviceHubNativeSessionExecutor: @unchecked Sendable {
      }
  
      /// Enqueues one receiver-originated RTCP datagram without blocking the
@@ -1017,7 +1194,7 @@
      func enqueueVideoControl(_ datagram: Data) {
          queue.async { [weak self] in
              guard
-@@ -363,7 +360,6 @@
+@@ -363,7 +360,6 @@ final class DeviceHubNativeSessionExecutor: @unchecked Sendable {
  
          isClosing = true
          context.beginClosing()
@@ -1025,94 +1202,3 @@
  
          var firstFailure = teardownFailure
          if let handle {
-diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
-index a2b116e..06eaa12 100644
---- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
-+++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport+CandidateVerification.swift
-@@ -168,6 +168,9 @@ extension RemotePairingBonjourTransport {
-         activeCandidateServiceKey = nil
-         if let verifiedDeviceID {
-             state.rejectedServiceNames.remove(job.serviceKey)
-+            if let snapshot = state.announces[job.serviceKey], snapshot.hostName != "skydive.local." {
-+                rememberLocalService(snapshot)
-+            }
-             state.matchesByServiceName[job.serviceKey] = verifiedDeviceID
-             browsingState = state
-             yieldAvailability(state)
-diff --git a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
-index dc9cbfd..9bbd2a7 100644
---- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
-+++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemotePairingBonjourTransport.swift
-@@ -25,6 +25,7 @@ public actor RemotePairingBonjourTransport {
-                 [RemotePairingAvailability],
-                 Error
-             >.Continuation
-+        var announces: [String: BonjourResolvedServiceSnapshot] = [:]
-         var didStart = false
-         var knownDevices: [KnownRemotePairingDevice]
-         var matchesByServiceName: [String: DeviceID] = [:]
-@@ -414,6 +415,48 @@ extension RemotePairingBonjourTransport {
-         for event in pendingEvents {
-             await receiveBrowserEvent(event, token: token)
-         }
-+        if !knownDevices.isEmpty, Self.discoveryFile != nil {
-+            Task { [weak self] in
-+                try? await Task.sleep(for: .milliseconds(1500))
-+                await self?.tryLocalDiscoveryHint(token: token)
-+            }
-+        }
-+    }
-+
-+    // Only this build routes every remote session to the local packet tunnel.
-+    private static var discoveryFile: URL? {
-+        guard Bundle.main.object(forInfoDictionaryKey: "LocalPairingHint") as? Bool == true else { return nil }
-+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
-+            .first?.appendingPathComponent("LocalDiscoveryHint.plist")
-+    }
-+
-+    struct LocalDiscoveryHint: Codable {
-+        let name: String
-+        let txt: Data
-+        let saved: Date
-+    }
-+
-+    func rememberLocalService(_ snapshot: BonjourResolvedServiceSnapshot) {
-+        guard let file = Self.discoveryFile else { return }
-+        let hint = LocalDiscoveryHint(name: snapshot.serviceName, txt: snapshot.txtRecord, saved: Date())
-+        guard let data = try? PropertyListEncoder().encode(hint) else { return }
-+        try? data.write(to: file, options: [.atomic, .completeFileProtection])
-+    }
-+
-+    private func tryLocalDiscoveryHint(token: UUID) async {
-+        guard let state = browsingState, state.token == token,
-+              state.matchesByServiceName.isEmpty,
-+              let file = Self.discoveryFile, let data = try? Data(contentsOf: file),
-+              let hint = try? PropertyListDecoder().decode(LocalDiscoveryHint.self, from: data),
-+              (0...604800).contains(Date().timeIntervalSince(hint.saved)),
-+              state.servicesByName[hint.name.lowercased()] == nil,
-+              let endpoint = try? NativeResolvedEndpoint(family: .ipv4,
-+                  address: Data([10, 7, 0, 1]), scopeID: 0, port: 49152) else { return }
-+        // Re-enter normal identity resolution and Pair Verify. A cached TXT
-+        // record alone must never mark a device reachable.
-+        await handleResolved(BonjourResolvedServiceSnapshot(
-+            serviceName: hint.name, hostName: "skydive.local.", port: 49152,
-+            resolvedEndpoints: [endpoint], txtRecord: hint.txt), token: token)
-     }
- 
-     private func receiveBrowserEvent(
-@@ -444,6 +487,7 @@ extension RemotePairingBonjourTransport {
-                 return
-             }
-             let serviceKey = serviceName.lowercased()
-+            state.announces.removeValue(forKey: serviceKey)
-             let removedMatch = state.matchesByServiceName.removeValue(
-                 forKey: serviceKey
-             )
-@@ -523,6 +567,7 @@ extension RemotePairingBonjourTransport {
-         state.nextCandidateRevision &+= 1
-         state.revisionsByServiceName[serviceKey] =
-             state.nextCandidateRevision
-+        state.announces[serviceKey] = snapshot
-         state.servicesByName[serviceKey] = service
-         browsingState = state
-         if needsActiveCancellation {

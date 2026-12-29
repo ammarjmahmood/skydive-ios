@@ -1,4 +1,5 @@
 import SwiftUI
+import DeviceHubTransport
 import SafariServices
 import UniformTypeIdentifiers
 
@@ -137,7 +138,9 @@ struct GlideHome: View {
                         await model.refreshRouteDiagnostics()
                         let route = model.routeSnapshot
                         if let event = route.events.last, event.code == "remote_pairing_connect_failed" {
-                            let traffic = await model.localConnection.pairingTraffic()
+                            let traffic = NativeResolvedEndpoint.cellularPairingEndpoint != nil
+                                ? "Cellular local connection failed on this iPhone."
+                                : await model.localConnection.pairingTraffic()
                             problem = "The iPhone pairing service didn’t connect. " + traffic
                         } else if let event = route.events.last, event.outcome == "failed" {
                             problem = "Phone control failed at \(event.stage ?? event.operation) (\(event.code ?? "unknown")). Open Settings → Phone control to reconnect."

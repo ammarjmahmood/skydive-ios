@@ -39,8 +39,13 @@ public enum RoutedNativeClient {
         throws(NativeSessionFailure) -> NativeRemoteSessionRequest {
         guard route.mode != .direct else { return request }
         do {
-            let endpoint = try NativeResolvedEndpoint(family: .ipv4, address: Data(route.peerBytes),
-                scopeID: 0, port: route.port(advertised: request.service.endpoint.port))
+            let endpoint: NativeResolvedEndpoint
+            if route.mode == .localVPN, let local = NativeResolvedEndpoint.cellularPairingEndpoint {
+                endpoint = local
+            } else {
+                endpoint = try NativeResolvedEndpoint(family: .ipv4, address: Data(route.peerBytes),
+                    scopeID: 0, port: route.port(advertised: request.service.endpoint.port))
+            }
             let service = try NativeRemoteService(endpoint: endpoint,
                 identifier: request.service.identifier, authTags: request.service.authTags)
             return NativeRemoteSessionRequest(generation: request.generation,
