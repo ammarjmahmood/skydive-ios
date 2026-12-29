@@ -280,7 +280,20 @@ struct PhoneSetup: View {
         }
         if model.hasSession || model.connecting { await model.stop() }
         guard !Task.isCancelled else { return }
-        explain("Skydive couldn’t reach this iPhone. Keep Wi-Fi on, unlock your phone and check Local Network in Skydive’s settings.",settings:true)
+        await model.refreshRouteDiagnostics()
+        guard !Task.isCancelled else { return }
+        let route = model.routeSnapshot
+        let detail: String
+        if let event = route.events.last, event.outcome == "failed" {
+            detail = "Phone control failed at \(event.stage ?? event.operation) (\(event.code ?? "unknown"))."
+        } else if route.verificationAttempts == 0 {
+            detail = "No paired iPhone appeared in Wi-Fi discovery. Check that Skydive is listed in Developer Mode."
+        } else if route.verificationSuccesses == 0 {
+            detail = "The iPhone appeared, but pairing verification timed out."
+        } else {
+            detail = "Pairing verified. Screen control did not start. Keep the phone unlocked and upright."
+        }
+        explain(detail, settings:true)
     }
 
     private func fail(_ text:String,settings:Bool = false,pair:Bool = false) {

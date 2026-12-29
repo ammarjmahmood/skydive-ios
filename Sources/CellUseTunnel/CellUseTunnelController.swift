@@ -48,6 +48,16 @@ public final class CellUseTunnelController {
                 try await Task.sleep(for: .milliseconds(150))
             }
         }
+        if existingConfiguration == configuration, existing?.enforceRoutes == true,
+           [.connected, .connecting, .reasserting].contains(manager.connection.status) {
+            manager.connection.stopVPNTunnel()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while manager.connection.status != .disconnected && manager.connection.status != .invalid {
+                try checkCancellation()
+                guard ContinuousClock.now < deadline else { throw TunnelError.connectionTimedOut }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
         let state = manager.connection.status
         if state == .connected || state == .connecting || state == .reasserting {
             guard existingConfiguration == configuration else { throw TunnelError.configurationInUse }
@@ -60,6 +70,7 @@ public final class CellUseTunnelController {
         tunnel.providerBundleIdentifier = providerBundleIdentifier
         tunnel.serverAddress = configuration.deviceAddress
         tunnel.providerConfiguration = configuration.providerValues
+        tunnel.enforceRoutes = false
         tunnel.disconnectOnSleep = false
         manager.protocolConfiguration = tunnel
         manager.localizedDescription = displayName
@@ -83,6 +94,18 @@ public final class CellUseTunnelController {
     public func disconnect() {
         cancelled = true
         manager?.connection.stopVPNTunnel()
+    }
+
+    public func pairingTraffic() async -> String {
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              session.status == .connected else { return "Tunnel offline" }
+        return await withCheckedContinuation { continuation in
+            do {
+                try session.sendProviderMessage(Data([1])) { reply in
+                    continuation.resume(returning: reply.flatMap { String(data: $0, encoding: .utf8) } ?? "No tunnel response")
+                }
+            } catch { continuation.resume(returning: "Tunnel status unavailable") }
+        }
     }
 
     private func checkCancellation() throws {

@@ -133,7 +133,21 @@ struct GlideHome: View {
                         problem = "Skydive couldn’t verify your pairing. Open Settings, then Phone control to pair again."
                     case .developerModeDisabled: problem = "Turn on Developer Mode in Settings under Privacy & Security."
                     case .deviceLocked: problem = "Unlock this iPhone and try again."
-                    default: problem = "Skydive couldn’t reach this iPhone. Check Wi-Fi and tap Start to retry."
+                    default:
+                        await model.refreshRouteDiagnostics()
+                        let route = model.routeSnapshot
+                        if let event = route.events.last, event.code == "remote_pairing_connect_failed" {
+                            let traffic = await model.localConnection.pairingTraffic()
+                            problem = "The iPhone pairing service didn’t connect. " + traffic
+                        } else if let event = route.events.last, event.outcome == "failed" {
+                            problem = "Phone control failed at \(event.stage ?? event.operation) (\(event.code ?? "unknown")). Open Settings → Phone control to reconnect."
+                        } else if route.verificationAttempts == 0 {
+                            problem = "No paired phone discovered. Connect to Wi-Fi, check Local Network access, then run Test phone control."
+                        } else if route.verificationSuccesses == 0 {
+                            problem = "Pair verification timed out. Unlock your phone and reconnect in Settings → Phone control."
+                        } else {
+                            problem = "Pairing verified, but screen control didn’t start. Run Test phone control in Settings."
+                        }
                     }
                 }
             }
