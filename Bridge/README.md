@@ -39,6 +39,18 @@ Choose **Chat Completions**, enter a trusted full HTTPS endpoint ending in /v1/c
 
 The selected destination receives the goal and full screenshots, including notifications. External mode has no microphone streaming. Use short supervised tasks. The existing background runner allows up to 22 seconds and this mode permits six decisions. Actions include tap, scroll, type into a focused field (1–32 printable ASCII characters per action), and finish. Return to the app to stop. Avoid sensitive screens. Only the endpoint and model preferences persist in the panel.
 
-The experimental reconnection fallback needs one successful Wi-Fi connection on this build. It retains a protected discovery hint for up to seven days and repeats normal pairing verification through the local tunnel. Test with Wi-Fi disconnected afterward. iOS may still require Wi-Fi for its developer service.
+## Reconnecting on cellular
+
+Build 85 keeps the local VPN and pairing verification on both network paths. On Wi-Fi, run **Settings → Test phone control** on the unlocked iPhone to save a verified discovery record. The app keeps this record in its protected cache for up to seven days. Clearing the cache or changing the pairing can require another Wi-Fi test.
+
+On cellular, a valid record lets Skydive try verification without waiting for Bonjour. A corrupt, expired or mismatched record cannot make the device reachable. iOS can still refuse the connection. The [LocalDevVPN cellular issue](https://github.com/jkcoxson/LocalDevVPN/issues/31) describes a similar limitation. If the cellular test fails, connect to Wi-Fi or try another device’s hotspot. Keep the existing pairing.
+
+To test on a phone, end the Wi-Fi session, switch Wi-Fi off in Settings, wait for LTE or 5G, then run **Test phone control** again. Reconnect Wi-Fi and repeat. The phone check opens a local screen capture session without starting a voice session.
+
+## Testing changes
+
+After bootstrap on a Mac, run `bash Scripts/test-cellular-discovery.sh` and `bash Scripts/test-reconnect.sh`. To run both suites inside a booted simulator, use `bash Scripts/test-simulator.sh <simulator-UDID>`. The tests exercise discovery and reconnect logic with simulated network and device responses. They cannot confirm carrier behavior.
+
+A Debug launch with the environment variable `SKYDIVE_PAIRING_TEST` set to `wifi` or `cached` checks the selected discovery path on a paired iPhone. Both use the embedded tunnel and stop after Pair Verify. The cached check disables Bonjour fallback so live discovery cannot mask a cache failure. The result in `Library/Caches/LocalPairingCheck.txt` contains the test mode and a status or error code. Relaunch normally after the check.
 
 Run the desktop integration test with `uv run --with 'mcp>=1.12,<2' python Bridge/test_bridge.py`.

@@ -379,6 +379,11 @@ final class ProbeModel {
         await configureClient()
     }
 
+    func lastPairingEvent() async -> (sequence: Int, failed: Bool) {
+        let event = await routeDiagnostics?.snapshot().events.last
+        return (event?.sequence ?? 0, event?.outcome == "failed" || event?.outcome == "unavailable")
+    }
+
     func refreshRouteDiagnostics() async {
         guard let routeDiagnostics else { return }
         let snapshot = await routeDiagnostics.snapshot()

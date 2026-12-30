@@ -5,7 +5,9 @@ import DeviceHubMedia
 import NetworkExtension
 
 enum GlideReconnectError: Error {
-    case tunnel, unavailable, choose, pairing, network, portrait, busy
+    case tunnel, unavailable, choose, pairing, network, portrait, busy, cellular
+
+    static let cellularMessage = "Phone control couldn’t connect over cellular. Join Wi-Fi or another device’s hotspot, then retry. Your pairing is saved."
 }
 
 @MainActor extension ProbeModel {
@@ -28,11 +30,11 @@ enum GlideReconnectError: Error {
         // Stop already closed the transport. Keep the idle paired client.
         if hasSession || connecting || discoveryActive { await stop() }
         try Task.checkCancellation()
-        if NativeResolvedEndpoint.cellularPairingEndpoint == nil {
-            do { try await localConnection.connect(displayName:"Skydive") }
-            catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }
-        }
+        do { try await localConnection.connect(displayName:"Skydive") }
+        catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }
         try Task.checkCancellation()
+        let cellular = NativeResolvedEndpoint.cellularPairingEndpoint != nil
+        let previousEvent = cellular ? await lastPairingEvent().sequence : nil
         await prepare()
         try Task.checkCancellation()
         guard initialized else { throw GlideReconnectError.network }
@@ -53,15 +55,16 @@ enum GlideReconnectError: Error {
             throw GlideReconnectError.choose
         }
         do {
-            try await waitForPhone(selected)
+            try await waitForPhone(selected, cellularAfter: previousEvent)
         } catch {
-            if !closing && (hasSession || connecting) { await stop() }
+            if !closing && (hasSession || connecting || (cellular && discoveryActive)) { await stop() }
             throw error
         }
     }
 
-    func waitForPhone(_ selected: DeviceSummary) async throws {
+    func waitForPhone(_ selected: DeviceSummary, cellularAfter previous: Int? = nil) async throws {
         let deadline = ContinuousClock.now.advanced(by:.seconds(25))
+        var nextCheck = ContinuousClock.now
         var requested = false
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
@@ -75,6 +78,14 @@ enum GlideReconnectError: Error {
                 connect(to:target)
                 requested = true
             }
+            if !requested, let previous, ContinuousClock.now >= nextCheck {
+                let event = await lastPairingEvent()
+                try Task.checkCancellation()
+                if !discoveryActive || (event.sequence > previous && event.failed) {
+                    throw GlideReconnectError.cellular
+                }
+                nextCheck = ContinuousClock.now.advanced(by: .milliseconds(200))
+            }
             if requested && !connecting && !hasSession { break }
             if requested && readyToStream { continue }
             try await Task.sleep(for:.milliseconds(40))
@@ -82,6 +93,7 @@ enum GlideReconnectError: Error {
         if hasSession, let frame = latestFrame, frame.metadata.orientation != .portrait {
             throw GlideReconnectError.portrait
         }
+        if !requested && previous != nil { throw GlideReconnectError.cellular }
         throw GlideReconnectError.unavailable
     }
 }

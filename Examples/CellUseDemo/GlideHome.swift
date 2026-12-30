@@ -143,6 +143,7 @@ struct GlideHome: View {
                 guard !Task.isCancelled else { return }
                 switch error as? GlideReconnectError {
                 case .pairing, .choose: setup = true
+                case .cellular: problem = GlideReconnectError.cellularMessage
                 case .tunnel: problem = "Skydive couldn’t start its local VPN. Check for another active VPN and try again."
                 case .network: problem = "Check Wi-Fi and Skydive’s Local Network permission, then try again."
                 case .portrait: problem = "Hold your iPhone upright and tap Start again."
@@ -158,9 +159,7 @@ struct GlideHome: View {
                         guard !Task.isCancelled else { return }
                         let route = model.routeSnapshot
                         if let event = route.events.last, event.code == "remote_pairing_connect_failed" {
-                            let traffic = NativeResolvedEndpoint.cellularPairingEndpoint != nil
-                                ? "Cellular local connection failed on this iPhone."
-                                : await model.localConnection.pairingTraffic()
+                            let traffic = await model.localConnection.pairingTraffic()
                             guard !Task.isCancelled else { return }
                             problem = "The iPhone pairing service didn’t connect. " + traffic
                         } else if let event = route.events.last, event.outcome == "failed" {
@@ -397,6 +396,8 @@ private struct SkydiveSettings: View {
             try await model.restorePhone()
             try Task.checkCancellation()
             screenCheck = "Screen capture is working."
+        } catch GlideReconnectError.cellular {
+            screenCheck = GlideReconnectError.cellularMessage
         } catch {
             screenCheck = "Couldn’t connect. Check Phone control and try again."
         }

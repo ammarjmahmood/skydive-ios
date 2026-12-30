@@ -39,13 +39,8 @@ public enum RoutedNativeClient {
         throws(NativeSessionFailure) -> NativeRemoteSessionRequest {
         guard route.mode != .direct else { return request }
         do {
-            let endpoint: NativeResolvedEndpoint
-            if route.mode == .localVPN, let local = NativeResolvedEndpoint.cellularPairingEndpoint {
-                endpoint = local
-            } else {
-                endpoint = try NativeResolvedEndpoint(family: .ipv4, address: Data(route.peerBytes),
-                    scopeID: 0, port: route.port(advertised: request.service.endpoint.port))
-            }
+            let endpoint = try NativeResolvedEndpoint(family: .ipv4, address: Data(route.peerBytes),
+                scopeID: 0, port: route.port(advertised: request.service.endpoint.port))
             let service = try NativeRemoteService(endpoint: endpoint,
                 identifier: request.service.identifier, authTags: request.service.authTags)
             return NativeRemoteSessionRequest(generation: request.generation,
@@ -64,11 +59,8 @@ public enum RoutedNativeClient {
                 try await native.makePairingSession(request)
             },
             makeRemoteSession: { (original) async throws(NativeSessionFailure) in
+                try await validateRoute(route, diagnostics: diagnostics, check: check)
                 let routed = try request(original, route: route)
-                // Only the fixed, device-local endpoint can operate without the VPN.
-                if route.mode != .localVPN || routed.service.endpoint.address != Data([127, 0, 0, 1]) {
-                    try await validateRoute(route, diagnostics: diagnostics, check: check)
-                }
                 await diagnostics.record("session", "creating")
                 do throws(NativeSessionFailure) {
                     let session = try await native.makeRemoteSession(routed)
@@ -80,11 +72,8 @@ public enum RoutedNativeClient {
                 }
             },
             verifyRemotePairing: { (original) async throws(NativeSessionFailure) in
+                try await validateRoute(route, diagnostics: diagnostics, check: check)
                 let routed = try request(original, route: route)
-                // Only the fixed, device-local endpoint can operate without the VPN.
-                if route.mode != .localVPN || routed.service.endpoint.address != Data([127, 0, 0, 1]) {
-                    try await validateRoute(route, diagnostics: diagnostics, check: check)
-                }
                 await diagnostics.record("verify", "started")
                 do throws(NativeSessionFailure) {
                     try await native.verifyRemotePairing(routed)

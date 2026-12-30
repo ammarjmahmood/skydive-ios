@@ -141,6 +141,8 @@ struct ExternalAgentPanel: View {
                 guard model.canArmControlDemo else { status = "Reconnect phone control and retry."; return }
                 model.armExternal(ExternalAgent(url: url, token: token, model: bridge ? "" : name, goal: goal))
                 token = ""
+            } catch GlideReconnectError.cellular {
+                status = GlideReconnectError.cellularMessage
             } catch { status = "Phone control unavailable. Check pairing and the local VPN." }
         }
     }

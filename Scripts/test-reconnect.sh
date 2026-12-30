@@ -53,9 +53,15 @@ struct Frame {
     var opened:String?
     var fail = false
     var stops = 0
+    var sequence = 0
+    var failedVerification = false
+    func lastPairingEvent() async -> (sequence: Int, failed: Bool) { (sequence, failedVerification) }
     func stop() async { stops += 1; discoveryActive = false; hasSession = false; latestFrame = nil }
     func prepare() async { initialized = true }
-    func startDiscovery() { discoveryActive = true }
+    func startDiscovery() {
+        discoveryActive = true
+        if failedVerification { sequence += 1 }
+    }
     func connect(to device:DeviceSummary) {
         opened = device.id.rawValue
         if !fail { hasSession = true; latestFrame = Frame() }
@@ -107,10 +113,21 @@ struct Frame {
         NativeResolvedEndpoint.cellularPairingEndpoint = 1
         let cellular = ProbeModel()
         try await cellular.restorePhone()
-        precondition(cellular.localConnection.calls == 0 && cellular.readyToStream)
-        print("Reconnect, cellular startup,  cancellation and repeated screenshot sessions passed")
+        precondition(cellular.localConnection.calls == 1 && cellular.readyToStream)
+        await cellular.stop()
+        cellular.devices[0].reachability = .unavailable
+        cellular.failedVerification = true
+        do { try await cellular.restorePhone(); fatalError() } catch GlideReconnectError.cellular {}
+        precondition(!cellular.discoveryActive && !cellular.hasSession)
+        cellular.failedVerification = false
+        cellular.devices[0].reachability = .reachable
+        NativeResolvedEndpoint.cellularPairingEndpoint = nil
+        try await cellular.restorePhone()
+        precondition(cellular.readyToStream && cellular.localConnection.calls == 3)
+        print("Reconnect, cellular startup, failed verification, Wi-Fi recovery, cancellation and repeated screenshot sessions passed")
     }
 }
 SWIFT
-swiftc -swift-version 6 "$tmp/reconnect.swift" "$tmp/test.swift" -o "$tmp/test"
-"$tmp/test"
+source Scripts/test-simulator.sh
+compile_swift_fixture -swift-version 6 "$tmp/reconnect.swift" "$tmp/test.swift" -o "$tmp/test"
+run_swift_fixture "$tmp/test"
