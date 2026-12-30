@@ -39,6 +39,11 @@ struct Frame {
 }
 @MainActor final class Tunnel {
     var calls = 0
+    var samples = 0
+    func pairingCounters() async -> (attempts: Int, replies: Int)? {
+        samples += 1
+        return (samples, 2)
+    }
     func connect(displayName:String) async throws { calls += 1 }
 }
 @MainActor final class ProbeModel {
@@ -55,7 +60,9 @@ struct Frame {
     var stops = 0
     var sequence = 0
     var failedVerification = false
-    func lastPairingEvent() async -> (sequence: Int, failed: Bool) { (sequence, failedVerification) }
+    func lastPairingEvent() async -> (sequence: Int, failed: Bool, code: String?, stage: String?) {
+        (sequence, failedVerification, "remote_pairing_connect_failed", "pair_verify")
+    }
     func stop() async { stops += 1; discoveryActive = false; hasSession = false; latestFrame = nil }
     func prepare() async { initialized = true }
     func startDiscovery() {
@@ -117,7 +124,16 @@ struct Frame {
         await cellular.stop()
         cellular.devices[0].reachability = .unavailable
         cellular.failedVerification = true
-        do { try await cellular.restorePhone(); fatalError() } catch GlideReconnectError.cellular {}
+        do { try await cellular.restorePhone(); fatalError() } catch GlideReconnectError.cellular(.noReply) {}
+        typealias Failure = CellularPairingFailure
+        let tcp = "remote_pairing_connect_failed"
+        precondition(Failure.classify(code: tcp, stage: nil, before: (9, 7), after: (9, 7)) == .noTraffic)
+        precondition(Failure.classify(code: tcp, stage: nil, before: (9, 7), after: (10, 8)) == .incompleteConnection)
+        precondition(Failure.classify(code: tcp, stage: nil, before: (9, 7), after: (0, 0)) == .connection)
+        precondition(Failure.classify(code: tcp, stage: nil, before: nil, after: (10, 8)) == .connection)
+        precondition(Failure.classify(code: "invalid_tunnel_address", stage: nil, before: nil, after: nil) == .route)
+        precondition(Failure.classify(code: nil, stage: "pair_verify_transport", before: nil, after: nil) == .transport)
+        precondition(Failure.classify(code: nil, stage: "pair_verify_peer_rejection", before: nil, after: nil) == .authentication)
         precondition(!cellular.discoveryActive && !cellular.hasSession)
         cellular.failedVerification = false
         cellular.devices[0].reachability = .reachable

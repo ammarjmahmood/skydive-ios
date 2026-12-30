@@ -41,11 +41,13 @@ The selected destination receives the goal and full screenshots, including notif
 
 ## Reconnecting on cellular
 
-Build 85 keeps the local VPN and pairing verification on both network paths. On Wi-Fi, run **Settings → Test phone control** on the unlocked iPhone to save a verified discovery record. The app keeps this record in its protected cache for up to seven days. Clearing the cache or changing the pairing can require another Wi-Fi test.
+Build 86 keeps the local VPN and pairing verification on both network paths. On Wi-Fi, run **Settings → Test phone control** on the unlocked iPhone to save a verified discovery record. The app keeps this record in its protected cache for up to seven days. Clearing the cache or changing the pairing can require another Wi-Fi test.
 
 On cellular, a valid record lets Skydive try verification without waiting for Bonjour. A corrupt, expired or mismatched record cannot make the device reachable. iOS can still refuse the connection. The [LocalDevVPN cellular issue](https://github.com/jkcoxson/LocalDevVPN/issues/31) describes a similar limitation. If the cellular test fails, connect to Wi-Fi or try another device’s hotspot. Keep the existing pairing.
 
 To test on a phone, end the Wi-Fi session, switch Wi-Fi off in Settings, wait for LTE or 5G, then run **Test phone control** again. Reconnect Wi-Fi and repeat. The phone check opens a local screen capture session without starting a voice session.
+
+On cellular, the app checks the VPN route again after 900 ms if the route is missing or points to another interface. It never retries authentication failures. A connection failure is classified using changes in the tunnel’s handshake counters during this attempt. The Debug app stores only the latest cellular result label in `Library/Caches/LastCellularCheck.txt`. This file contains no pairing data, addresses, screen or audio.
 
 ## Testing changes
 

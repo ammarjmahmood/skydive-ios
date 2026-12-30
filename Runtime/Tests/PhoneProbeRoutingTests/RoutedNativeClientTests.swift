@@ -3,6 +3,7 @@ import DeviceHubTransport
 import Foundation
 import PhoneProbeCore
 import Testing
+import Synchronization
 @testable import PhoneProbeRouting
 
 private func fixture() throws -> NativeRemoteSessionRequest {
@@ -113,4 +114,43 @@ func missingVPNNeverCallsNativeTransport(_ status: VPNRouteStatus) async throws 
     #expect(!json.contains("10.7.0.1"))
     #expect(!json.contains("synthetic-device"))
     #expect(!json.contains("synthetic-peer"))
+}
+
+@Test(arguments: [VPNRouteStatus.tunnel, .unavailable, .otherInterface, .direct])
+func cellularRouteRecheckRequiresConfirmedTunnel(_ finalPath: VPNRouteStatus) async throws {
+    let calls = Calls()
+    let checks = Mutex(0)
+    let diagnostics = RouteDiagnostics(mode: .localVPN)
+    let client = RoutedNativeClient.wrap(stub(calls),
+        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"),
+        diagnostics: diagnostics, allowRouteRetry: { true }, check: { _ in
+            checks.withLock { count in
+                count += 1
+                return count == 1 ? .otherInterface : finalPath
+            }
+        })
+    let request = try fixture()
+    if finalPath == .tunnel {
+        try await client.verifyRemotePairing(request)
+        #expect(await calls.requests.count == 1)
+    } else {
+        await #expect(throws: NativeSessionFailure.self) { try await client.verifyRemotePairing(request) }
+        #expect(await calls.requests.isEmpty)
+    }
+    #expect(checks.withLock { $0 } == 2)
+    #expect(await diagnostics.snapshot().path == finalPath)
+}
+
+@Test func cancelledRouteWaitNeverStartsVerification() async throws {
+    let calls = Calls()
+    let diagnostics = RouteDiagnostics(mode: .localVPN)
+    let client = RoutedNativeClient.wrap(stub(calls),
+        route: try ConnectionRoute(mode: .localVPN, peer: "10.7.0.1"),
+        diagnostics: diagnostics, allowRouteRetry: { true }, check: { _ in .unavailable })
+    let request = try fixture()
+    let task = Task { try await client.verifyRemotePairing(request) }
+    task.cancel()
+    do { try await task.value; Issue.record("Cancelled verification unexpectedly succeeded") }
+    catch let failure as NativeSessionFailure { #expect(failure.code == "invalid_state" && !failure.retryable) }
+    #expect(await calls.requests.isEmpty)
 }

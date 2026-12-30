@@ -52,6 +52,7 @@ public enum RoutedNativeClient {
 
     public static func wrap(_ native: NativeSessionClient, route: ConnectionRoute,
         diagnostics: RouteDiagnostics,
+        allowRouteRetry: @escaping @Sendable () -> Bool = { NativeResolvedEndpoint.cellularPairingEndpoint != nil },
         check: @escaping @Sendable (ConnectionRoute) -> VPNRouteStatus = VPNRouteCheck.status
     ) -> NativeSessionClient {
         NativeSessionClient(capabilities: native.capabilities,
@@ -59,7 +60,7 @@ public enum RoutedNativeClient {
                 try await native.makePairingSession(request)
             },
             makeRemoteSession: { (original) async throws(NativeSessionFailure) in
-                try await validateRoute(route, diagnostics: diagnostics, check: check)
+                try await validateRoute(route, diagnostics: diagnostics, allowRetry: allowRouteRetry, check: check)
                 let routed = try request(original, route: route)
                 await diagnostics.record("session", "creating")
                 do throws(NativeSessionFailure) {
@@ -72,7 +73,7 @@ public enum RoutedNativeClient {
                 }
             },
             verifyRemotePairing: { (original) async throws(NativeSessionFailure) in
-                try await validateRoute(route, diagnostics: diagnostics, check: check)
+                try await validateRoute(route, diagnostics: diagnostics, allowRetry: allowRouteRetry, check: check)
                 let routed = try request(original, route: route)
                 await diagnostics.record("verify", "started")
                 do throws(NativeSessionFailure) {
@@ -86,10 +87,19 @@ public enum RoutedNativeClient {
     }
 
     private static func validateRoute(_ route: ConnectionRoute, diagnostics: RouteDiagnostics,
+        allowRetry: @Sendable () -> Bool,
         check: @Sendable (ConnectionRoute) -> VPNRouteStatus) async throws(NativeSessionFailure) {
-        let status = check(route)
+        var status = check(route)
+        // On a cellular handoff the provider may be connected just before iOS
+        // installs its host route. Recheck once before any native I/O.
+        if route.mode == .localVPN, status == .otherInterface || status == .unavailable, allowRetry() {
+            await diagnostics.record("route", "waiting")
+            do { try await Task.sleep(for: .milliseconds(900)) }
+            catch { throw NativeSessionFailure(code: "invalid_state", stage: "session_lifecycle", retryable: false) }
+            status = check(route)
+        }
         await diagnostics.path(status)
-        guard status == .direct || status == .tunnel else {
+        guard status == (route.mode == .direct ? .direct : .tunnel) else {
             let failure = NativeSessionFailure(code: "invalid_tunnel_address", stage: "native_boundary", retryable: true)
             await diagnostics.record("route", "unavailable", failure: failure)
             throw failure

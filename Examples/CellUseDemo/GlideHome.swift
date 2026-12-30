@@ -143,7 +143,7 @@ struct GlideHome: View {
                 guard !Task.isCancelled else { return }
                 switch error as? GlideReconnectError {
                 case .pairing, .choose: setup = true
-                case .cellular: problem = GlideReconnectError.cellularMessage
+                case let .cellular(reason): problem = reason.message
                 case .tunnel: problem = "Skydive couldn’t start its local VPN. Check for another active VPN and try again."
                 case .network: problem = "Check Wi-Fi and Skydive’s Local Network permission, then try again."
                 case .portrait: problem = "Hold your iPhone upright and tap Start again."
@@ -396,8 +396,8 @@ private struct SkydiveSettings: View {
             try await model.restorePhone()
             try Task.checkCancellation()
             screenCheck = "Screen capture is working."
-        } catch GlideReconnectError.cellular {
-            screenCheck = GlideReconnectError.cellularMessage
+        } catch let GlideReconnectError.cellular(reason) {
+            screenCheck = reason.message
         } catch {
             screenCheck = "Couldn’t connect. Check Phone control and try again."
         }

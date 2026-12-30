@@ -1,5 +1,5 @@
-#if os(iOS)
 import Foundation
+#if os(iOS)
 @preconcurrency import NetworkExtension
 
 /// Host-app controller. Retain one instance per embedded provider identifier.
@@ -97,14 +97,20 @@ public final class CellUseTunnelController {
     }
 
     public func pairingTraffic() async -> String {
+        await pairingStatus().message
+    }
+
+    /// Cumulative TCP counters for the current tunnel, reset on provider restart.
+    public func pairingCounters() async -> (attempts: Int, replies: Int)? {
+        guard case let .counts(attempts, replies) = await pairingStatus() else { return nil }
+        return (attempts, replies)
+    }
+
+    private func pairingStatus() async -> TunnelPairingStatus {
         guard let session = manager?.connection as? NETunnelProviderSession,
-              session.status == .connected else { return "Tunnel offline" }
-        return await withCheckedContinuation { continuation in
-            do {
-                try session.sendProviderMessage(Data([1])) { reply in
-                    continuation.resume(returning: reply.flatMap { String(data: $0, encoding: .utf8) } ?? "No tunnel response")
-                }
-            } catch { continuation.resume(returning: "Tunnel status unavailable") }
+              session.status == .connected else { return .offline }
+        return await TunnelPairingStatus.request { reply in
+            try session.sendProviderMessage(Data([1]), responseHandler: reply)
         }
     }
 
@@ -133,3 +139,50 @@ public final class CellUseTunnelController {
     }
 }
 #endif
+
+enum TunnelPairingStatus: Sendable, Equatable {
+    case counts(Int, Int)
+    case offline, unavailable, noResponse
+
+    var message: String {
+        switch self {
+        case let .counts(attempts, replies): "Tunnel SYN \(attempts), SYN-ACK \(replies)"
+        case .offline: "Tunnel offline"
+        case .unavailable: "Tunnel status unavailable"
+        case .noResponse: "No tunnel response"
+        }
+    }
+
+    static func parse(_ data: Data?) -> Self {
+        guard let data, data.count <= 64, let text = String(data: data, encoding: .utf8) else {
+            return .noResponse
+        }
+        let fields = text.split(separator: " ")
+        guard fields.count == 5, let attempts = Int(fields[2].dropLast()), attempts >= 0,
+              let replies = Int(fields[4]), replies >= 0 else { return .noResponse }
+        let result = Self.counts(attempts, replies)
+        return text == result.message ? result : .noResponse
+    }
+
+    @MainActor
+    static func request(timeout: Duration = .milliseconds(500),
+                        send: (@escaping @Sendable (Data?) -> Void) throws -> Void) async -> Self {
+        guard !Task.isCancelled else { return .noResponse }
+        // The first reply wins. Finishing the stream on timeout or cancellation
+        // makes any late provider callback harmless.
+        let (responses, sink) = AsyncStream<Self>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let timer = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            sink.finish()
+        }
+        defer { timer.cancel(); sink.finish() }
+        do {
+            try send { data in
+                sink.yield(Self.parse(data))
+                sink.finish()
+            }
+        } catch { return .unavailable }
+        for await response in responses { return response }
+        return .noResponse
+    }
+}
