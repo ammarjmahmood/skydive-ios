@@ -1,5 +1,6 @@
 import Foundation
 import DeviceHubCore
+import DeviceHubTransport
 import DeviceHubMedia
 import NetworkExtension
 
@@ -27,8 +28,10 @@ enum GlideReconnectError: Error {
         // Stop already closed the transport. Keep the idle paired client.
         if hasSession || connecting || discoveryActive { await stop() }
         try Task.checkCancellation()
-        do { try await localConnection.connect(displayName:"Skydive") }
-        catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }
+        if NativeResolvedEndpoint.cellularPairingEndpoint == nil {
+            do { try await localConnection.connect(displayName:"Skydive") }
+            catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }
+        }
         try Task.checkCancellation()
         await prepare()
         try Task.checkCancellation()

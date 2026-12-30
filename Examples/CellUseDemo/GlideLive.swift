@@ -475,7 +475,14 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             }
         }
         run = Task {
+            let watchdog = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(45)) } catch { return }
+                guard let self, self.generation == id, self.active, !self.connected else { return }
+                self.stop("Startup timed out. " + self.message, .connectionFailed)
+            }
+            defer { watchdog.cancel() }
             do {
+                message = "Checking microphone access…"
                 guard await AVAudioApplication.requestRecordPermission() else { throw GlideError("Allow microphone access in Settings.") }
                 try Task.checkCancellation()
                 try await connect(model,account)
@@ -522,13 +529,16 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         guard let data = pc.dataChannel(forLabel:"",configuration:dc) else { throw GlideError("No command channel.") }
         let listener = Events()
         events = listener; channel = data; data.delegate = listener
+        message = "Preparing the voice connection…"
         let offer = try await pc.offer(for:constraints)
         try Task.checkCancellation()
         try await pc.setLocalDescription(offer)
         for _ in 0..<150 where pc.iceGatheringState != .complete { try await Task.sleep(for:.milliseconds(20)) }
         try Task.checkCancellation()
+        message = "Waiting for the Skydive server…"
         let answer = try await account.answer(pc.localDescription?.sdp ?? offer.sdp,width:cursor.width,height:cursor.height,pairedLaunchAvailable:skydive_launch_available())
         try Task.checkCancellation()
+        message = "Opening the voice and command channel…"
         try await pc.setRemoteDescription(RTCSessionDescription(type:.answer,sdp:answer))
         for _ in 0..<750 where data.readyState != .open { try await Task.sleep(for:.milliseconds(20)) }
         try Task.checkCancellation()

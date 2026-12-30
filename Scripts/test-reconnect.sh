@@ -20,6 +20,9 @@ import Foundation
     func string(forKey key:String) -> String? { values[key] as? String }
     func set(_ value:Any,forKey key:String) { values[key] = value }
 }
+@MainActor enum NativeResolvedEndpoint {
+    static var cellularPairingEndpoint: Int?
+}
 struct DeviceSummary {
     struct ID: Equatable { let rawValue:String }
     enum State { case reachable, unavailable }
@@ -101,7 +104,11 @@ struct Frame {
         await idle.stop()
         try await idle.restorePhone()
         precondition(idle.readyToStream && idle.opened == "one")
-        print("Reconnect, cancellation and repeated screenshot sessions passed")
+        NativeResolvedEndpoint.cellularPairingEndpoint = 1
+        let cellular = ProbeModel()
+        try await cellular.restorePhone()
+        precondition(cellular.localConnection.calls == 0 && cellular.readyToStream)
+        print("Reconnect, cellular startup,  cancellation and repeated screenshot sessions passed")
     }
 }
 SWIFT

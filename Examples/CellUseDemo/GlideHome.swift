@@ -21,6 +21,7 @@ struct GlideHome: View {
     @State private var account = GlideAccount()
     @State private var live = GlideLive()
     @AppStorage("glide.connectedOnce") private var returning = false
+    @State private var attemptID = UUID()
     @State private var reconnect: Task<Void,Never>?
     private var canStart: Bool { returning || model.phoneReady }
     @State private var login: Task<Void,Never>?
@@ -64,7 +65,13 @@ struct GlideHome: View {
         return canStart ? "Ready to dive?" : "Connect this iPhone"
     }
     private var subtitle: String {
-        if reconnect != nil { return "Keep your iPhone upright while Skydive connects." }
+        if reconnect != nil {
+            let path = NativeResolvedEndpoint.cellularPairingEndpoint == nil ? "VPN" : "Cellular"
+            if model.hasSession { return path + " · Waiting for screen capture" }
+            if model.connecting { return path + " · Opening phone control" }
+            if model.discoveryActive { return path + " · Finding and verifying paired phone" }
+            return path + " · Preparing phone connection"
+        }
         if let issue = live.issue { return issue.hint }
         if live.active { return live.quietInput || live.paused ? live.message : live.note?.text ?? live.message }
         if account.busy {
@@ -107,8 +114,20 @@ struct GlideHome: View {
         guard reconnect == nil, !live.active, account.signedIn else { return }
         problem = ""
         let tap = ProcessInfo.processInfo.systemUptime
+        let id = UUID()
+        attemptID = id
         reconnect = Task { @MainActor in
-            defer { reconnect = nil }
+            let watchdog = Task { @MainActor in
+                do { try await Task.sleep(for: .seconds(35)) } catch { return }
+                guard attemptID == id, let pending = reconnect else { return }
+                problem = "Startup timed out. " + subtitle
+                pending.cancel()
+                reconnect = nil
+            }
+            defer {
+                watchdog.cancel()
+                if attemptID == id { reconnect = nil }
+            }
             do {
                 guard !Task.isCancelled else { return }
                 let meter = Task { await account.usage() }
@@ -136,11 +155,13 @@ struct GlideHome: View {
                     case .deviceLocked: problem = "Unlock this iPhone and try again."
                     default:
                         await model.refreshRouteDiagnostics()
+                        guard !Task.isCancelled else { return }
                         let route = model.routeSnapshot
                         if let event = route.events.last, event.code == "remote_pairing_connect_failed" {
                             let traffic = NativeResolvedEndpoint.cellularPairingEndpoint != nil
                                 ? "Cellular local connection failed on this iPhone."
                                 : await model.localConnection.pairingTraffic()
+                            guard !Task.isCancelled else { return }
                             problem = "The iPhone pairing service didn’t connect. " + traffic
                         } else if let event = route.events.last, event.outcome == "failed" {
                             problem = "Phone control failed at \(event.stage ?? event.operation) (\(event.code ?? "unknown")). Open Settings → Phone control to reconnect."
